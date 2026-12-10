@@ -7,6 +7,7 @@ restrictive networks while remaining trivial to mock in offline unit tests.
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import urllib.error
@@ -83,7 +84,14 @@ class DohDnsClient:
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # nosec B310
                     payload = json.loads(resp.read().decode("utf-8"))
-            except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                OSError,
+                http.client.HTTPException,
+                ValueError,  # includes json.JSONDecodeError and UnicodeDecodeError
+            ) as exc:
+                # Any transport or decoding failure moves on to the next resolver.
                 last_error = exc
                 continue
 

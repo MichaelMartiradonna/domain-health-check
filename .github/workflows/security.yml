@@ -48,7 +48,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install Semgrep
-        run: python -m pip install --upgrade pip semgrep
+        run: python -m pip install semgrep==1.189.0
 
       - name: Run Semgrep SAST rules
         run: semgrep scan --config p/python --severity ERROR --error --metrics=off .

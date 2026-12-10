@@ -7,6 +7,7 @@ and zero authenticated or intrusive probing.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import re
 import socket
@@ -58,6 +59,38 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, D401
         return None
+
+
+def is_same_site_host(host: str | None, domain: str) -> bool:
+    """True when `host` is the scanned domain or one of its subdomains (e.g. www.<domain>).
+
+    A scan of www.<domain> also accepts the bare <domain> and its subdomains.
+    """
+    if not host:
+        return False
+    candidate = host.lower().rstrip(".")
+    roots = {domain}
+    if domain.startswith("www.") and domain.count(".") >= 2:
+        roots.add(domain[4:])
+    return any(candidate == root or candidate.endswith("." + root) for root in roots)
+
+
+class _SameSiteHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follows redirects only to HTTPS URLs on the scanned domain or its subdomains.
+
+    Any other redirect (plain HTTP, or another host) is not followed, so header checks
+    never leave the scanned site and never read headers from an unencrypted response.
+    """
+
+    def __init__(self, domain: str) -> None:
+        super().__init__()
+        self.domain = domain
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        target = urllib.parse.urlparse(urllib.parse.urljoin(req.full_url, newurl))
+        if target.scheme != "https" or not is_same_site_host(target.hostname, self.domain):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def normalize_domain(raw_domain: str) -> str:
@@ -148,8 +181,13 @@ def fetch_http_response(
     *,
     follow_redirects: bool = False,
     timeout: float = DEFAULT_TIMEOUT,
+    allowed_domain: str | None = None,
 ) -> HttpProbeResult:
-    """Perform a single read-only HTTP/HTTPS GET request and return status + lowercase headers."""
+    """Perform a single read-only HTTP/HTTPS GET request and return status + lowercase headers.
+
+    With follow_redirects=True, redirects are followed only to HTTPS URLs on `allowed_domain`
+    (or the request URL's own host when not given) and its subdomains.
+    """
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}")
@@ -159,11 +197,11 @@ def fetch_http_response(
         headers={"User-Agent": "domain-health-check/0.1 (read-only public check)"},
         method="GET",
     )
-    opener = (
-        urllib.request.build_opener()
-        if follow_redirects
-        else urllib.request.build_opener(_NoRedirectHandler())
-    )
+    if follow_redirects:
+        site = allowed_domain or (parsed.hostname or "")
+        opener = urllib.request.build_opener(_SameSiteHttpsRedirectHandler(site))
+    else:
+        opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
         with opener.open(req, timeout=timeout) as resp:
             headers = {k.lower(): v for k, v in resp.headers.items()}
@@ -330,6 +368,19 @@ def check_spf(domain: str, resolver: DnsResolver) -> CheckResult:
             evidence={"record": record, "all_mechanism": all_mechanism, "dns_lookups": lookup_count},
         )
 
+    redirect_target = next((t.split("=", 1)[1] for t in tokens if t.startswith("redirect=")), None)
+    if all_mechanism is None and redirect_target:
+        return CheckResult(
+            id="email_spf",
+            category="Email Authentication",
+            title="SPF Record",
+            status="pass",
+            summary=f"Single SPF record that hands its policy to {redirect_target} via redirect= ({lookup_count} direct lookup(s)).",
+            business_impact="Receiving mail providers apply the policy published at the redirect target.",
+            recommendation=f"Confirm the record at {redirect_target} ends with '~all' or '-all' (this tool does not follow redirect=).",
+            evidence={"record": record, "all_mechanism": None, "redirect": redirect_target, "dns_lookups": lookup_count},
+        )
+
     if all_mechanism in (None, "?all"):
         return CheckResult(
             id="email_spf",
@@ -440,6 +491,24 @@ def check_dmarc(domain: str, resolver: DnsResolver) -> CheckResult:
             business_impact="Domain spoofing is observed but not blocked or sent to spam yet.",
             recommendation="Review DMARC aggregate reports to confirm legitimate senders pass, then tighten policy to 'p=quarantine' or 'p=reject'.",
             evidence={"host": dmarc_host, "record": record, "policy": policy, "rua": rua},
+        )
+
+    pct_raw = tags.get("pct", "").strip()
+    if pct_raw.isdigit() and int(pct_raw) < 100:
+        pct = int(pct_raw)
+        return CheckResult(
+            id="email_dmarc",
+            category="Email Authentication",
+            title="DMARC Policy",
+            status="warn",
+            summary=f"DMARC policy p={policy} applies to only {pct}% of failing mail (pct={pct}).",
+            business_impact=(
+                "No spoofed mail is quarantined or rejected yet."
+                if pct == 0
+                else f"About {100 - pct}% of spoofed mail is still treated as if no policy existed."
+            ),
+            recommendation="Raise pct to 100 (or remove the pct tag) once reports show legitimate senders pass.",
+            evidence={"host": dmarc_host, "record": record, "policy": policy, "pct": pct, "rua": rua},
         )
 
     if not rua:
@@ -637,6 +706,19 @@ def check_https_redirect(
     location = resp.headers.get("location", "")
     is_redirect = resp.status_code in (301, 302, 307, 308)
     redirects_to_https = location.lower().startswith("https://")
+    target_host = urllib.parse.urlparse(location).hostname if redirects_to_https else None
+
+    if is_redirect and redirects_to_https and not is_same_site_host(target_host, domain):
+        return CheckResult(
+            id="https_redirect",
+            category="Web & Transport Security",
+            title="HTTP to HTTPS Redirect",
+            status="warn",
+            summary=f"HTTP redirects to HTTPS on a different host ({target_host}), not on {domain}.",
+            business_impact="Visitors leave this domain on their first visit; confirm the other site is yours and intended.",
+            recommendation=f"Redirect http://{domain}/ to https://{domain}/ (or https://www.{domain}/) first.",
+            evidence={"url": http_url, "status_code": resp.status_code, "location": location},
+        )
 
     if is_redirect and redirects_to_https:
         permanent = resp.status_code in (301, 308)
@@ -820,6 +902,14 @@ def check_security_headers(
             )
         )
 
+    unfollowed = headers.get("location") if 300 <= resp.status_code < 400 else None
+    if unfollowed:
+        # The redirect left the site or dropped to plain HTTP, so it was not followed;
+        # the headers above were read from this HTTPS redirect response itself.
+        results = [
+            dataclasses.replace(r, evidence={**r.evidence, "redirect_not_followed": unfollowed})
+            for r in results
+        ]
     return results
 
 
@@ -886,7 +976,7 @@ def run_domain_health_check(
     tls_fn = tls_fetcher or (lambda d: fetch_tls_cert(d, timeout=timeout, now_utc=now))
     http_fn = http_fetcher or (
         lambda url, follow_redirects=False: fetch_http_response(
-            url, follow_redirects=follow_redirects, timeout=timeout
+            url, follow_redirects=follow_redirects, timeout=timeout, allowed_domain=clean_domain
         )
     )
 

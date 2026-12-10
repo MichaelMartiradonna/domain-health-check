@@ -3,24 +3,29 @@
 from __future__ import annotations
 
 import datetime as dt
+import http.client
 import io
 import json
 import ssl
 import tempfile
 import unittest
+import urllib.request
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+from domain_health import checks as checks_mod
+from domain_health import dns_client as dns_mod
 from domain_health.checks import (
     HttpProbeResult,
     TlsCertInfo,
+    is_same_site_host,
     normalize_dkim_selector,
     normalize_domain,
     run_domain_health_check,
 )
 from domain_health.cli import main as cli_main
-from domain_health.dns_client import DnsLookupError, unquote_txt_record
+from domain_health.dns_client import DnsLookupError, DohDnsClient, unquote_txt_record
 from domain_health.scorecard import render_html_scorecard
 
 FIXED_NOW = dt.datetime(2026, 12, 6, 12, 0, 0, tzinfo=dt.timezone.utc)
@@ -311,7 +316,7 @@ class HtmlScorecardTests(unittest.TestCase):
         )
         html_doc = render_html_scorecard(report)
         self.assertIn("<!DOCTYPE html>", html_doc)
-        self.assertIn("Read-Only Passive Notice", html_doc)
+        self.assertIn("Read-Only, Non-Intrusive Notice", html_doc)
         self.assertNotIn("<script>alert", html_doc)
         self.assertNotIn("<img src=x", html_doc)
         self.assertIn("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;", html_doc)
@@ -389,6 +394,111 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(cli_main(["example.com"]), 0)
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(cli_main(["example.com", "--strict"]), 1)
+
+
+class EdgeCaseTests(unittest.TestCase):
+    """Edge cases found in the 2026-12-09 pre-push review."""
+
+    def _report(self, resolver=None, http_fetcher=_healthy_http):
+        return run_domain_health_check(
+            "example.com",
+            resolver=resolver or _healthy_resolver(),
+            tls_fetcher=_healthy_tls,
+            http_fetcher=http_fetcher,
+            now_utc=FIXED_NOW,
+        )
+
+    def test_spf_redirect_without_all_passes_with_delegation_note(self) -> None:
+        resolver = FakeDnsResolver(
+            {
+                ("example.com", "MX"): ["10 mail.example.com."],
+                ("example.com", "TXT"): ["v=spf1 redirect=_spf.google.com"],
+                ("_dmarc.example.com", "TXT"): ["v=DMARC1; p=reject; rua=mailto:d@example.com"],
+            }
+        )
+        spf = next(c for c in self._report(resolver).checks if c.id == "email_spf")
+        self.assertEqual(spf.status, "pass")
+        self.assertEqual(spf.evidence["redirect"], "_spf.google.com")
+        self.assertIn("does not follow redirect=", spf.recommendation)
+
+    def test_dmarc_partial_pct_warns(self) -> None:
+        for pct, expected in (("0", "warn"), ("50", "warn"), ("100", "pass")):
+            with self.subTest(pct=pct):
+                resolver = FakeDnsResolver(
+                    {
+                        ("example.com", "MX"): ["10 mail.example.com."],
+                        ("example.com", "TXT"): ["v=spf1 -all"],
+                        ("_dmarc.example.com", "TXT"): [f"v=DMARC1; p=quarantine; pct={pct}; rua=mailto:d@example.com"],
+                    }
+                )
+                dmarc = next(c for c in self._report(resolver).checks if c.id == "email_dmarc")
+                self.assertEqual(dmarc.status, expected)
+
+    def test_https_redirect_to_other_host_warns_but_www_passes(self) -> None:
+        def make(location: str):
+            def fetch(url: str, *, follow_redirects: bool = False) -> HttpProbeResult:
+                if url.startswith("http://"):
+                    return HttpProbeResult(url, url, 301, {"location": location})
+                return _healthy_http(url, follow_redirects=follow_redirects)
+            return fetch
+
+        cases = (
+            ("https://other-site.example/", "warn"),
+            ("https://example.com.evil.example/", "warn"),
+            ("https://www.example.com/", "pass"),
+            ("https://example.com/", "pass"),
+        )
+        for location, expected in cases:
+            with self.subTest(location=location):
+                check = next(c for c in self._report(http_fetcher=make(location)).checks if c.id == "https_redirect")
+                self.assertEqual(check.status, expected)
+
+    def test_same_site_host_rules(self) -> None:
+        self.assertTrue(is_same_site_host("example.com", "example.com"))
+        self.assertTrue(is_same_site_host("WWW.Example.com.", "example.com"))
+        self.assertTrue(is_same_site_host("example.com", "www.example.com"))
+        self.assertFalse(is_same_site_host("notexample.com", "example.com"))
+        self.assertFalse(is_same_site_host("example.com.evil.example", "example.com"))
+        self.assertFalse(is_same_site_host(None, "example.com"))
+
+    def test_header_redirects_followed_only_to_same_site_https(self) -> None:
+        handler = checks_mod._SameSiteHttpsRedirectHandler("example.com")
+        req = urllib.request.Request("https://example.com/")
+        follow = handler.redirect_request(req, None, 301, "Moved", {}, "https://www.example.com/home")
+        self.assertIsNotNone(follow)
+        self.assertEqual(follow.full_url, "https://www.example.com/home")
+        self.assertIsNone(handler.redirect_request(req, None, 301, "Moved", {}, "http://example.com/"))
+        self.assertIsNone(handler.redirect_request(req, None, 302, "Found", {}, "https://other-site.example/"))
+
+    def test_unfollowed_redirect_is_noted_in_header_evidence(self) -> None:
+        def fetch(url: str, *, follow_redirects: bool = False) -> HttpProbeResult:
+            if url.startswith("http://"):
+                return HttpProbeResult(url, url, 301, {"location": "https://example.com/"})
+            return HttpProbeResult(url, url, 301, {"location": "https://other-site.example/"})
+
+        hsts = next(c for c in self._report(http_fetcher=fetch).checks if c.id == "header_hsts")
+        self.assertEqual(hsts.evidence["redirect_not_followed"], "https://other-site.example/")
+
+    def test_doh_client_falls_back_on_bad_body_and_http_errors(self) -> None:
+        class FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        good = json.dumps({"Status": 0, "Answer": [{"type": 15, "data": "10 mail.example.com."}]}).encode()
+        responses = iter([FakeResp(bytes([0xFF, 0xFE]) + b" not utf-8"), FakeResp(good)])
+        client = DohDnsClient(endpoints=("https://a.example/dns", "https://b.example/dns"))
+        with mock.patch.object(dns_mod.urllib.request, "urlopen", side_effect=lambda *a, **k: next(responses)):
+            self.assertEqual(client.query("example.com", "MX"), ["10 mail.example.com."])
+
+        def incomplete(*args, **kwargs):
+            raise http.client.IncompleteRead(b"")
+
+        with mock.patch.object(dns_mod.urllib.request, "urlopen", side_effect=incomplete):
+            with self.assertRaises(DnsLookupError):
+                client.query("example.com", "MX")
 
 
 if __name__ == "__main__":

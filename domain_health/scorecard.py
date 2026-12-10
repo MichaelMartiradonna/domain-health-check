@@ -319,9 +319,9 @@ def render_html_scorecard(report: DomainReport) -> str:
     </table>
 
     <footer class="footer">
-      <strong>Read-Only Passive Notice:</strong> This report inspects publicly published DNS records (MX, SPF, DMARC, optional DKIM),
-      the public TLS certificate on port 443, and standard HTTP/HTTPS response headers only. No port scanning, vulnerability exploitation,
-      or authenticated access was performed.
+      <strong>Read-Only, Non-Intrusive Notice:</strong> This report reads publicly published DNS records (MX, SPF, DMARC, optional DKIM)
+      and makes ordinary visitor connections to the domain on ports 80 and 443 to read its TLS certificate and HTTP/HTTPS response headers.
+      No port scanning, vulnerability exploitation, or authenticated access was performed.
     </footer>
   </main>
 </body>

@@ -4,7 +4,7 @@ A zero-dependency, read-only Python CLI that checks **public records only** for 
 
 Designed for IT support troubleshooting, onboarding pre-checks, and non-intrusive small-business domain health reviews.
 
-> **Read-Only Public Scope:** This tool queries only publicly published DNS records (via standard DNS-over-HTTPS), the public TLS certificate presented on port 443, and standard HTTP/HTTPS response headers. It performs **no** port scanning, brute-forcing, credentialed access, or active vulnerability probing.
+> **Read-Only Public Scope:** This tool queries only publicly published DNS records (via standard DNS-over-HTTPS) and makes ordinary visitor connections on ports 80 and 443 to read the public TLS certificate and HTTP/HTTPS response headers. Redirects are followed only to HTTPS pages on the same domain or its subdomains. It performs **no** port scanning, brute-forcing, credentialed access, or active vulnerability probing.
 
 ## How It Works
 
@@ -26,11 +26,11 @@ flowchart LR
 | Check ID | Category | What It Inspects |
 |---|---|---|
 | `dns_mx` | Email Deliverability | Public `MX` records (flags missing MX or Null MX `0 .`) |
-| `email_spf` | Email Authentication | Single `v=spf1` TXT record, `-all`/`~all` vs `+all`/`?all`, RFC 7208 10-lookup limit |
-| `email_dmarc` | Email Authentication | `_dmarc.<domain>` policy (`p=reject`/`quarantine`/`none`) and `rua=` reporting |
+| `email_spf` | Email Authentication | Single `v=spf1` TXT record, `-all`/`~all` vs `+all`/`?all`, `redirect=` delegation (noted, not followed), RFC 7208 10-lookup limit (direct mechanisms only; nested includes are not expanded) |
+| `email_dmarc` | Email Authentication | `_dmarc.<domain>` policy (`p=reject`/`quarantine`/`none`), partial `pct=` rollout, and `rua=` reporting |
 | `email_dkim` | Email Authentication | Optional `<selector>._domainkey.<domain>` public key presence (`--dkim-selector`) |
 | `tls_cert` | Web & Transport | Public X.509 certificate validity, TLS protocol version, expiry (<30 days warns, expired fails) |
-| `https_redirect` | Web & Transport | Single `GET http://<domain>/` verifying 301/302/307/308 redirect to `https://` |
+| `https_redirect` | Web & Transport | Single `GET http://<domain>/` verifying 301/302/307/308 redirect to `https://` on the same domain (another host warns) |
 | `header_hsts` | HTTP Security Headers | `Strict-Transport-Security` header with `max-age > 0` |
 | `header_csp` | HTTP Security Headers | `Content-Security-Policy` header presence |
 | `header_x_content_type_options` | HTTP Security Headers | `X-Content-Type-Options: nosniff` |
