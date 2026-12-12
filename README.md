@@ -56,6 +56,8 @@ python -m domain_health example.com --strict
 - `1`: One or more checks failed (or warnings present with `--strict`).
 - `2`: Invalid CLI arguments, malformed domain/selector, or refused output overwrite.
 
+> **Platform Note (Windows TLS Trust Store):** `tls_cert` uses Python's standard `ssl.create_default_context()`, which validates against the operating system's local CA store without performing browser-style AIA intermediate-certificate fetching. On Windows machines that have not cached a site's intermediate CA yet (observed with `example.com`), `tls_cert` can report a local verification failure on a certificate browsers accept; Linux runners with a full CA bundle (`ca-certificates`) do not have that cache dependency.
+
 ## Running Offline Unit Tests
 
 All unit tests mock DNS, TLS, and HTTP responses completely offline (`0` network calls, `$0` cost):
